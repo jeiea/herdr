@@ -1291,7 +1291,7 @@ impl WindowsInputMapper {
         if key.unicode == 0 {
             return None;
         }
-        if !key.key_down {
+        if !key.key_down && !Self::is_alt_code(key) {
             return Some(Vec::new());
         }
 
@@ -2856,6 +2856,22 @@ mod tests {
             translate(records),
             vec![crate::protocol::ClientInputEvent::Paste {
                 text: "alpha\rbravo".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn pasting_an_arrow_between_letters_preserves_it() {
+        let mut records: Vec<_> = "\x1b[200~A".chars().map(key_char).collect();
+        records.push(key_vk_up_with_unicode(0x41, 'A', 0x0010));
+        records.push(key_vk(0x12, 0x0002));
+        records.push(key_vk_up_with_unicode(0x12, '→', 0));
+        records.extend("B\x1b[201~".chars().map(key_char));
+
+        assert_eq!(
+            translate(records),
+            vec![crate::protocol::ClientInputEvent::Paste {
+                text: "A→B".into()
             }]
         );
     }
