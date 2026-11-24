@@ -1,0 +1,22 @@
+[tools]
+zig = "0.16.0"
+
+[tasks.build]
+description = "Build the Windows release of herdr"
+dir = "{{config_root}}"
+run_windows = "pwsh -NoProfile -File scripts/build_windows.ps1"
+
+[tasks.install]
+description = "Build herdr and replace the current Windows standalone executable"
+dir = "{{config_root}}"
+run_windows = "pwsh -NoProfile -File scripts/install_windows_build.ps1"
+
+[tasks.stop-all]
+description = "Stop all local herdr sessions and their pane processes"
+dir = "{{config_root}}"
+run_windows = "pwsh -NoProfile -File scripts/stop_windows_sessions.ps1"
+
+[tasks.update]
+description = "Install herdr, stop all local sessions and reopen the configured terminal"
+dir = "{{config_root}}"
+run_windows = "pwsh -NoProfile -File scripts/update_windows.ps1"
