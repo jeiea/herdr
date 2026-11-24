@@ -1,0 +1,7 @@
+[tools]
+zig = "0.16.0"
+
+[tasks.install]
+description = "Build herdr and replace the current Windows standalone executable"
+dir = "{{config_root}}"
+run_windows = "pwsh -NoProfile -File scripts/install_windows_build.ps1"
