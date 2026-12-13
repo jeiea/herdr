@@ -6048,6 +6048,28 @@ fn client_popup_plain_page_key_remains_popup_input() {
 }
 
 #[test]
+fn client_paste_preserves_line_count_including_blank_lines() {
+    with_terminal_attach_runtime(b"\x1b[?2004h", 0, |runtime, input_rx| {
+        apply_client_pane_input_events(
+            runtime,
+            &[crate::protocol::ClientPaneInputEvent::Paste(
+                "one\r\ntwo\n\nthree".into(),
+            )],
+        )
+        .expect("client paste");
+
+        assert_eq!(
+            input_rx.try_recv().expect("forwarded paste"),
+            Bytes::from_static(if cfg!(windows) {
+                b"\x1b[200~one\rtwo\r\rthree\x1b[201~"
+            } else {
+                b"\x1b[200~one\r\ntwo\n\nthree\x1b[201~"
+            })
+        );
+    });
+}
+
+#[test]
 fn terminal_attach_paste_uses_plain_text_when_runtime_did_not_enable_brackets() {
     with_terminal_attach_runtime(b"", 0, |runtime, input_rx| {
         apply_terminal_attach_input(runtime, b"\x1b[200~line one\nline two\x1b[201~".to_vec())
@@ -6056,7 +6078,7 @@ fn terminal_attach_paste_uses_plain_text_when_runtime_did_not_enable_brackets() 
         assert_eq!(
             input_rx.try_recv().expect("forwarded paste"),
             Bytes::from_static(if cfg!(windows) {
-                b"line one\r\nline two"
+                b"line one\rline two"
             } else {
                 b"line one\nline two"
             })
@@ -6073,7 +6095,7 @@ fn terminal_attach_paste_preserves_brackets_when_runtime_enabled_them() {
         assert_eq!(
             input_rx.try_recv().expect("forwarded paste"),
             Bytes::from_static(if cfg!(windows) {
-                b"\x1b[200~line one\r\nline two\x1b[201~"
+                b"\x1b[200~line one\rline two\x1b[201~"
             } else {
                 b"\x1b[200~line one\nline two\x1b[201~"
             })

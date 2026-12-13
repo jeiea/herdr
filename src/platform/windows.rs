@@ -716,7 +716,7 @@ pub(crate) fn terminal_title_for_presentation(title: &str) -> &str {
 }
 
 pub(crate) fn prepare_paste_text_for_pty_platform(text: String) -> String {
-    text.replace("\r\n", "\n").replace('\n', "\r\n")
+    text.replace("\r\n", "\r").replace('\n', "\r")
 }
 
 pub(crate) fn normalize_cwd_for_launch_platform(path: &std::path::Path) -> PathBuf {
@@ -3791,10 +3791,12 @@ mod tests {
     }
 
     #[test]
-    fn paste_text_uses_windows_line_endings() {
+    fn paste_sends_one_carriage_return_per_line_break() {
+        let text = "one\ntwo\r\nthree\rfour\r\n\r\nfive\n";
         assert_eq!(
-            super::prepare_paste_text_for_pty_platform("one\ntwo\r\nthree\rfour".to_owned()),
-            "one\r\ntwo\r\nthree\rfour"
+            super::prepare_paste_text_for_pty_platform(text.to_owned()),
+            "one\rtwo\rthree\rfour\r\rfive\r",
+            "keep blank lines and the final line break"
         );
     }
 
