@@ -432,6 +432,7 @@ impl TerminalState {
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
         let previous_session = self.current_session_identity_for_persistence();
         if let Some(status) = status {
+            let previous_agent = self.session_agent();
             if !self.program_status_active() {
                 self.program_status_fallback_agent_label =
                     self.fallback_agent_label().map(str::to_owned);
@@ -439,6 +440,10 @@ impl TerminalState {
             }
             self.program_status = Some(status);
             self.program_status_observed_at = Some(observed_at);
+            self.clear_full_lifecycle_hook_suppression_for_detected_agent(
+                previous_agent,
+                status.agent,
+            );
         } else {
             self.reset_program_status_at(observed_at);
         }
@@ -485,12 +490,9 @@ impl TerminalState {
         {
             return None;
         }
-        if let Some(agent) = self
-            .effective_known_agent()
-            .filter(|_| self.program_status_active())
-        {
+        if self.program_status_active() {
             return Some(self.set_detected_state_with_screen_signals_at(
-                Some(agent),
+                self.effective_known_agent(),
                 AgentState::Unknown,
                 false,
                 false,
@@ -615,9 +617,7 @@ impl TerminalState {
             let mut reset_sources = Vec::new();
             let mut stale_sessions = Vec::new();
             for (source, suppressed) in &mut self.suppressed_full_lifecycle_hook_reports {
-                if crate::detect::parse_agent_label(&suppressed.agent_label) != agent
-                    || suppressed.reason == FullLifecycleHookSuppressionReason::HookClear
-                {
+                if !suppressed.should_reset_on_exit(agent, program_exited) {
                     continue;
                 }
                 let exited_session_ref = suppressed
@@ -1102,10 +1102,7 @@ impl TerminalState {
             return FullLifecycleHookReportRoute::Ignore;
         }
 
-        let known_agent = crate::detect::parse_agent_label(agent_label);
-        let process_present = known_agent.is_some()
-            && self.detected_agent == known_agent
-            && self.recent_agent_process_exit.is_none();
+        let session_agent_matches = self.matching_session_agent(agent_label).is_some();
         let anchored_session_ref = self
             .hook_authority
             .as_ref()
@@ -1123,7 +1120,7 @@ impl TerminalState {
                 .is_none_or(|incoming| incoming == anchored)
         });
         let opencode_cross_talk = (source, agent_label) == ("herdr:opencode", "opencode")
-            && process_present
+            && session_agent_matches
             && anchored_session_ref
                 .zip(session_ref.as_ref())
                 .is_some_and(|(anchored, incoming)| anchored != incoming);
@@ -1134,12 +1131,12 @@ impl TerminalState {
             if suppressed.agent_label != agent_label {
                 return FullLifecycleHookReportRoute::Ignore;
             }
-            if suppressed.reason == FullLifecycleHookSuppressionReason::HookClear {
+            if !suppressed.awaiting_agent() {
                 let reanchor_sequence = matches!(
                     (&suppressed.session_ref, session_ref),
                     (Some(previous), Some(incoming)) if previous != incoming
                 );
-                return if reanchor_sequence {
+                return if session_agent_matches && reanchor_sequence {
                     FullLifecycleHookReportRoute::Accept {
                         reanchor_sequence: true,
                     }
@@ -1149,7 +1146,7 @@ impl TerminalState {
             }
         }
 
-        if process_present
+        if session_agent_matches
             && session_anchored
             && !self
                 .suppressed_full_lifecycle_hook_reports
@@ -1322,7 +1319,7 @@ impl TerminalState {
                 if !should_clear {
                     return true;
                 }
-                if suppressed.reason == FullLifecycleHookSuppressionReason::ProcessExit {
+                if suppressed.awaiting_agent() {
                     if let Some(session_ref) = suppressed.replacement_session_ref.take() {
                         if let Some(exited_session_ref) = suppressed
                             .session_ref
@@ -1622,18 +1619,14 @@ impl TerminalState {
         session_start_source: Option<String>,
     ) -> Option<TerminalStateMutation> {
         let session_ref = session_ref?;
-        let known_agent = crate::detect::parse_agent_label(&agent_label);
-        let process_present = known_agent.is_some()
-            && self.detected_agent == known_agent
-            && self.recent_agent_process_exit.is_none();
+        let matching_agent = self.matching_session_agent(&agent_label);
         let full_lifecycle_source =
             crate::detect::full_lifecycle_hook_authority(&source, &agent_label);
         let generation_gated = self
             .suppressed_full_lifecycle_hook_reports
             .get(&source)
             .is_some_and(|suppressed| {
-                suppressed.agent_label == agent_label
-                    && suppressed.reason != FullLifecycleHookSuppressionReason::HookClear
+                suppressed.agent_label == agent_label && suppressed.awaiting_agent()
             });
         let session_anchored = self.hook_authority.as_ref().is_some_and(|authority| {
             authority.source == source
@@ -1646,7 +1639,7 @@ impl TerminalState {
             session_start_source.as_deref(),
             seq,
         );
-        let selection_can_reconcile = unsequenced_selection && process_present;
+        let selection_can_reconcile = unsequenced_selection && matching_agent.is_some();
         if selection_can_reconcile {
             self.suppressed_full_lifecycle_hook_reports.remove(&source);
         } else if full_lifecycle_source && unsequenced_selection {
@@ -1680,7 +1673,7 @@ impl TerminalState {
         }
         if full_lifecycle_source
             && !selection_can_reconcile
-            && (!process_present || generation_gated || !session_anchored)
+            && (matching_agent.is_none() || generation_gated || !session_anchored)
         {
             if !Self::session_start_source_is_recognized(session_start_source.as_deref()) {
                 return None;
@@ -1726,8 +1719,8 @@ impl TerminalState {
             }
             self.hook_report_sequences.insert(source.clone(), seq);
 
-            if process_present {
-                self.clear_full_lifecycle_hook_suppression_for_detected_agent(None, known_agent);
+            if matching_agent.is_some() {
+                self.clear_full_lifecycle_hook_suppression_for_detected_agent(None, matching_agent);
                 let current_session = self.current_session_identity_for_persistence();
                 return Some(TerminalStateMutation {
                     effective_state_change: self.recompute_effective_state(
@@ -1766,7 +1759,7 @@ impl TerminalState {
                             && current_value != session_ref.value
                     },
                 );
-        if replacing_identity_only_session && !process_present {
+        if replacing_identity_only_session && matching_agent.is_none() {
             return None;
         }
         let owner_conflicts = self.current_session_owner_conflicts(&source, &agent_label);
@@ -1848,6 +1841,19 @@ impl TerminalState {
             session_ref_changed: previous_session != current_session,
             agent_released: false,
         })
+    }
+
+    fn matching_session_agent(&self, label: &str) -> Option<Agent> {
+        self.session_agent()
+            .filter(|agent| crate::detect::parse_agent_label(label) == Some(*agent))
+    }
+
+    fn session_agent(&self) -> Option<Agent> {
+        if let Some(status) = self.program_status {
+            return status.agent;
+        }
+        self.detected_agent
+            .filter(|_| self.recent_agent_process_exit.is_none())
     }
 
     fn known_agent_label_conflicts_with_detected_agent(&self, agent_label: &str) -> bool {
@@ -2619,6 +2625,18 @@ impl TerminalState {
     }
 }
 
+impl SuppressedFullLifecycleHookReport {
+    fn should_reset_on_exit(&self, agent: Option<Agent>, program_exited: bool) -> bool {
+        self.awaiting_agent()
+            && (program_exited || crate::detect::parse_agent_label(&self.agent_label) == agent)
+    }
+
+    fn awaiting_agent(&self) -> bool {
+        self.reason == FullLifecycleHookSuppressionReason::ProcessExit
+            || self.replacement_session_ref.is_some()
+    }
+}
+
 pub(crate) fn stabilize_agent_detection(detection: crate::detect::AgentDetection) -> AgentState {
     detection.state
 }
@@ -2676,6 +2694,115 @@ mod tests {
 
         terminal.set_program_status_at(None, now + Duration::from_millis(1));
         assert_eq!(terminal.state, AgentState::Idle);
+    }
+
+    fn test_pi_session(name: &str) -> crate::agent_resume::AgentSessionRef {
+        crate::agent_resume::AgentSessionRef::path(test_session_path(name)).unwrap()
+    }
+
+    fn working_app(agent: Agent) -> ProgramStatus {
+        ProgramStatus {
+            state: AgentState::Working,
+            agent: Some(agent),
+        }
+    }
+
+    fn report_pi_start(
+        terminal: &mut TerminalState,
+        session: &crate::agent_resume::AgentSessionRef,
+        seq: u64,
+    ) -> Option<TerminalStateMutation> {
+        terminal.set_agent_session_ref_for_session_start(
+            "herdr:pi".into(),
+            "pi".into(),
+            Some(session.clone()),
+            Some(seq),
+            Some("startup".into()),
+        )
+    }
+
+    #[test]
+    fn program_status_confirms_the_session_in_either_order() {
+        let session = test_pi_session("pi.jsonl");
+        let status = working_app(Agent::Pi);
+        for status_first in [true, false] {
+            let mut terminal = test_terminal();
+            let changed = if status_first {
+                terminal.set_program_status_at(Some(status), Instant::now());
+                report_pi_start(&mut terminal, &session, 1)
+            } else {
+                report_pi_start(&mut terminal, &session, 1);
+                assert!(!terminal.session_ref_is_current(&session));
+                terminal.set_program_status_at(Some(status), Instant::now())
+            };
+            assert!(changed.unwrap().session_ref_changed);
+            assert!(terminal.session_ref_is_current(&session));
+        }
+    }
+
+    #[test]
+    fn program_status_exit_rejects_late_hooks_even_after_an_app_change() {
+        let report_idle = |terminal: &mut TerminalState, session, seq| {
+            terminal.set_hook_authority_with_session_ref(
+                "herdr:pi".into(),
+                "pi".into(),
+                AgentState::Idle,
+                None,
+                Some(session),
+                Some(seq),
+            )
+        };
+        for agent in [Agent::Pi, Agent::Codex] {
+            let mut terminal = test_terminal();
+            let session = test_pi_session("pi.jsonl");
+            terminal.set_program_status_at(Some(working_app(Agent::Pi)), Instant::now());
+            report_pi_start(&mut terminal, &session, 1);
+            assert!(report_idle(&mut terminal, session, 2).is_some());
+            assert_eq!(terminal.state, AgentState::Working);
+
+            terminal.set_program_status_at(Some(working_app(agent)), Instant::now());
+            terminal.clear_program_status_on_exit(Instant::now());
+
+            let late = test_pi_session("late.jsonl");
+            assert!(report_idle(&mut terminal, late.clone(), 3).is_none());
+            assert!(!terminal.session_ref_is_current(&late));
+            assert_eq!(terminal.effective_agent_label(), None);
+
+            let next = test_pi_session("next.jsonl");
+            report_pi_start(&mut terminal, &next, 4);
+            terminal.set_program_status_at(Some(working_app(Agent::Pi)), Instant::now());
+            assert!(terminal.session_ref_is_current(&next));
+        }
+    }
+
+    #[test]
+    fn program_status_requires_a_matching_app_to_confirm_a_session() {
+        for (detected, agent) in [
+            (None, None),
+            (Some(Agent::Pi), None),
+            (None, Some(Agent::Codex)),
+        ] {
+            let mut terminal = test_terminal();
+            terminal.set_detected_state(detected, AgentState::Working);
+            let status = ProgramStatus {
+                state: AgentState::Idle,
+                agent,
+            };
+            terminal.set_program_status_at(Some(status), Instant::now());
+            let session = test_pi_session("pi.jsonl");
+            report_pi_start(&mut terminal, &session, 1);
+            assert!(!terminal.session_ref_is_current(&session));
+
+            terminal.clear_program_status_on_exit(Instant::now());
+            terminal.set_program_status_at(
+                Some(ProgramStatus {
+                    agent: Some(Agent::Pi),
+                    ..status
+                }),
+                Instant::now(),
+            );
+            assert!(!terminal.session_ref_is_current(&session));
+        }
     }
 
     #[test]
